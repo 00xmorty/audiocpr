@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""AudioCPR: privacy-conscious, read-only macOS audio triage."""
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.1.0"
+DEVICE_RE = re.compile(r"^\s{8}([^:\n][^:\n]*):\s*$")
+
+
+def run(command: list[str]) -> tuple[int, str]:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=20)
+        return result.returncode, result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+
+def read_or_run(path: str | None, command: list[str]) -> tuple[int, str]:
+    if path:
+        try:
+            return 0, Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise RuntimeError(f"cannot read {path}: {exc}") from exc
+    return run(command)
+
+
+def parse_devices(text: str) -> list[str]:
+    devices: list[str] = []
+    for line in text.splitlines():
+        match = DEVICE_RE.match(line)
+        if match:
+            name = match.group(1).strip()
+            if name not in devices:
+                devices.append(name)
+    return devices
+
+
+def service_state(text: str, process_running: bool) -> str:
+    lowered = text.lower()
+    if process_running or 'state = running' in lowered:
+        return "running"
+    if 'state = waiting' in lowered or 'state = exited' in lowered:
+        return "loaded-not-running"
+    return "unknown"
+
+
+def build_report(profiler: str, launchctl: str, process_running: bool) -> dict[str, object]:
+    devices = parse_devices(profiler)
+    state = service_state(launchctl, process_running)
+    clues: list[str] = []
+    if not devices:
+        clues.append("No audio device heading was found in the available system_profiler output.")
+    if state == "unknown":
+        clues.append("coreaudiod state could not be confirmed with the available read-only probes.")
+    return {
+        "read_only": True,
+        "audio_devices": devices,
+        "device_count": len(devices),
+        "coreaudiod_state": state,
+        "clues": clues,
+        "recovery_ladder": [
+            "Confirm the intended output in System Settings > Sound.",
+            "Disconnect and reconnect one dock, display, or audio interface; then compare a new report.",
+            "Quit and reopen only the affected audio app.",
+            "Log out or restart macOS if audio remains unavailable.",
+            "Check the device vendor for a compatible driver or firmware update.",
+        ],
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Read-only macOS audio triage")
+    parser.add_argument("--system-profiler-file", help="parse saved system_profiler SPAudioDataType output")
+    parser.add_argument("--launchctl-file", help="parse saved launchctl service output")
+    parser.add_argument("--process-running", action="store_true", help="fixture hint: coreaudiod was observed")
+    parser.add_argument("--json", action="store_true", help="emit JSON")
+    parser.add_argument("--version", action="version", version=f"audiocpr {VERSION}")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    fixture_mode = bool(args.system_profiler_file or args.launchctl_file)
+    if platform.system() != "Darwin" and not fixture_mode:
+        print("audiocpr: live inspection requires macOS; use saved-input options", file=sys.stderr)
+        return 2
+    try:
+        _, profiler = read_or_run(args.system_profiler_file, ["system_profiler", "SPAudioDataType", "-detailLevel", "mini"])
+        _, launchctl = read_or_run(args.launchctl_file, ["launchctl", "print", "system/com.apple.audio.coreaudiod"])
+    except RuntimeError as exc:
+        print(f"audiocpr: {exc}", file=sys.stderr)
+        return 2
+    running = args.process_running
+    if platform.system() == "Darwin" and not args.process_running and not args.launchctl_file:
+        code, _ = run(["pgrep", "-x", "coreaudiod"])
+        running = code == 0
+    report = build_report(profiler, launchctl, running)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print("AudioCPR (read-only)")
+    print(f"coreaudiod: {report['coreaudiod_state']}")
+    print(f"Audio device headings: {report['device_count']}")
+    for device in report["audio_devices"]:
+        print(f"- {device}")
+    for clue in report["clues"]:
+        print(f"Clue: {clue}")
+    print("Safe recovery ladder:")
+    for number, step in enumerate(report["recovery_ladder"], 1):
+        print(f"{number}. {step}")
+    print("Nothing was changed. This report cannot prove hardware or driver failure.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
