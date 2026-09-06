@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEVICE_RE = re.compile(r"^\s{8}([^:\n][^:\n]*):\s*$")
 
 
@@ -81,6 +81,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--launchctl-file", help="parse saved launchctl service output")
     parser.add_argument("--process-running", action="store_true", help="fixture hint: coreaudiod was observed")
     parser.add_argument("--json", action="store_true", help="emit JSON")
+    parser.add_argument("--redact", action="store_true", help="replace device names with numbered labels")
     parser.add_argument("--version", action="version", version=f"audiocpr {VERSION}")
     return parser.parse_args()
 
@@ -91,17 +92,33 @@ def main() -> int:
     if platform.system() != "Darwin" and not fixture_mode:
         print("audiocpr: live inspection requires macOS; use saved-input options", file=sys.stderr)
         return 2
+    if args.process_running and not fixture_mode:
+        print("audiocpr: --process-running requires saved input", file=sys.stderr)
+        return 2
     try:
-        _, profiler = read_or_run(args.system_profiler_file, ["system_profiler", "SPAudioDataType", "-detailLevel", "mini"])
-        _, launchctl = read_or_run(args.launchctl_file, ["launchctl", "print", "system/com.apple.audio.coreaudiod"])
+        if fixture_mode:
+            # Missing saved inputs stay unknown: never mix host and fixture data.
+            audio_code, profiler = read_or_run(args.system_profiler_file, []) if args.system_profiler_file else (127, "")
+            service_code, launchctl = read_or_run(args.launchctl_file, []) if args.launchctl_file else (127, "")
+        else:
+            audio_code, profiler = run(["system_profiler", "SPAudioDataType", "-detailLevel", "mini"])
+            service_code, launchctl = run(["launchctl", "print", "system/com.apple.audio.coreaudiod"])
     except RuntimeError as exc:
-        print(f"audiocpr: {exc}", file=sys.stderr)
+        print("audiocpr: cannot read saved input" if args.redact else f"audiocpr: {exc}", file=sys.stderr)
         return 2
     running = args.process_running
-    if platform.system() == "Darwin" and not args.process_running and not args.launchctl_file:
+    if not fixture_mode:
         code, _ = run(["pgrep", "-x", "coreaudiod"])
         running = code == 0
-    report = build_report(profiler, launchctl, running)
+    report = build_report(profiler if audio_code == 0 else "", launchctl if service_code == 0 else "", running)
+    report["input_mode"] = "saved" if fixture_mode else "live"
+    report["redacted"] = args.redact
+    if audio_code != 0:
+        report["clues"].append("Audio device input unavailable; device count is not evidence of absence.")
+    if service_code != 0:
+        report["clues"].append("Service input unavailable; state uses only the process hint/probe, if available.")
+    if args.redact:
+        report["audio_devices"] = [f"Audio device {i + 1}" for i in range(report["device_count"])]
     if args.json:
         print(json.dumps(report, indent=2))
         return 0

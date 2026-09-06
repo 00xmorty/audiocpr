@@ -35,5 +35,6 @@ assert r['coreaudiod_state'] == 'running'
 assert r['device_count'] == 2
 assert r['audio_devices'] == ['MacBook Pro Speakers', 'USB Audio DAC']
 PY
-python3 audiocpr --version | grep -q '0.1.0'
-echo 'PASS: syntax, fixture parser, JSON, safety smoke'
+python3 audiocpr --version | grep -q '0.2.0'
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+echo 'PASS: syntax, fixture parser, JSON, safety smoke, privacy and offline isolation'
